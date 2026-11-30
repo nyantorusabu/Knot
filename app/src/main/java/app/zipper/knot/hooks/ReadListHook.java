@@ -1,5 +1,6 @@
 package app.zipper.knot.hooks;
 
+import android.content.Context;
 import android.view.View;
 import app.zipper.knot.Knot;
 import app.zipper.knot.KnotConfig;
@@ -7,13 +8,14 @@ import app.zipper.knot.LineVersion;
 import app.zipper.knot.LoadParam;
 import app.zipper.knot.Reflect;
 import app.zipper.knot.SettingsStore;
-import app.zipper.knot.ui.ReadListViewer;
+import app.zipper.knot.ui.MessageReadSheet;
+import app.zipper.knot.utils.LineDBUtils;
 import io.github.libxposed.api.XposedInterface;
 import java.lang.reflect.Method;
 
 /**
- * Opens the read-user list (LINE's reaction list design) when the read label of one of my own
- * messages is tapped. The label is located by LINE's own {@code chat_ui_row_read_count} view id.
+ * Opens the read history sheet when the read label of one of my own messages is tapped. The label
+ * is located by LINE's own {@code chat_ui_row_read_count} view id.
  */
 public class ReadListHook implements BaseHook {
 
@@ -97,7 +99,19 @@ public class ReadListHook implements BaseHook {
     View label = root.findViewById(labelId);
     if (label == null) return;
 
-    label.setOnClickListener(v -> ReadListViewer.show(v, msgId));
+    label.setOnClickListener(
+        v -> {
+          Context context = v.getContext();
+          if (context == null) return;
+          // The chat id lookup opens the chat database, so it runs off the UI thread
+          new Thread(
+                  () -> {
+                    String chatId = LineDBUtils.resolveOwnMessageChatId(msgId);
+                    if (chatId == null) return;
+                    v.post(() -> MessageReadSheet.show(context, chatId, msgId));
+                  })
+              .start();
+        });
   }
 
   // Resource ids are stable for a running app process, so the identifier lookup runs only once

@@ -64,41 +64,6 @@ public class LineDBUtils {
     return null;
   }
 
-  private static volatile boolean picturePathUnsupported = false;
-
-  // A nonempty picture_path is usable regardless of the version-specific picture_status value.
-  public static String resolveMemberPicturePath(String mid) {
-    if (mid == null || picturePathUnsupported) return null;
-    try {
-      Context context = Knot.currentApplication();
-      if (context == null) return null;
-      File dbFile = context.getDatabasePath("contact");
-      if (!dbFile.exists()) return null;
-      SQLiteDatabase db =
-          SQLiteDatabase.openDatabase(dbFile.getAbsolutePath(), null, SQLiteDatabase.OPEN_READONLY);
-      try {
-        Cursor cursor =
-            db.rawQuery(
-                "SELECT picture_path FROM contacts WHERE mid = ? LIMIT 1", new String[] {mid});
-        try {
-          if (cursor.moveToFirst()) {
-            String path = cursor.getString(0);
-            if (path != null && !path.isEmpty()) return path;
-          }
-          return null;
-        } finally {
-          cursor.close();
-        }
-      } finally {
-        db.close();
-      }
-    } catch (Throwable t) {
-      Knot.log("Knot: profile picture lookup failed: " + t);
-      picturePathUnsupported = true;
-      return null;
-    }
-  }
-
   public static class MemberProfile {
     public final String name;
     public final String picturePath;
