@@ -4,10 +4,13 @@ import static app.zipper.knot.mapping.Finder.sig;
 
 import app.zipper.knot.LineVersion;
 import java.lang.reflect.Modifier;
+import java.util.Arrays;
 import java.util.List;
 import org.luckypray.dexkit.query.matchers.ClassMatcher;
 import org.luckypray.dexkit.query.matchers.FieldMatcher;
 import org.luckypray.dexkit.query.matchers.MethodMatcher;
+import org.luckypray.dexkit.result.FieldData;
+import org.luckypray.dexkit.result.MethodData;
 
 final class MessageRules {
 
@@ -101,6 +104,61 @@ final class MessageRules {
         f.method(
             manager,
             MethodMatcher.create().addUsingField(FieldMatcher.create().name("PROCESSING")));
+
+    c.readReceipt.bottomSheetDialogClass =
+        f.clsIn(
+            "com.google.android.material.bottomsheet",
+            ClassMatcher.create()
+                .addMethod(
+                    MethodMatcher.create().name("setContentView").paramTypes("android.view.View")));
+
+    String usageEnum =
+        f.classUsing(
+            ClassMatcher.create().fieldCount(7),
+            "MENTION_SUGGEST",
+            "SENDER_PROFILE",
+            "CONTACT_MESSAGE",
+            "FRIEND_LIST",
+            "TALK_MEMBER");
+    c.readReceipt.profileAvatarUsageEnumClass = usageEnum;
+    List<String> bindParams =
+        Arrays.asList(
+            "android.widget.ImageView", "java.lang.String", "java.lang.String", usageEnum);
+    MethodData cautiousViewCreated =
+        f.methodData(
+            "com.linecorp.line.chat.ui.impl.header.contact.dialog.CautiousContactHandleDialogFragmentImpl",
+            MethodMatcher.create().name("onViewCreated"));
+    for (MethodData callee : Finder.invokes(cautiousViewCreated)) {
+      if (callee.isMethod()
+          && "void".equals(callee.getReturnTypeName())
+          && callee.getParamTypeNames().equals(bindParams)) {
+        c.readReceipt.profileAvatarBinderClass = callee.getClassName();
+        c.readReceipt.profileAvatarBinderMethod = callee.getName();
+        break;
+      }
+    }
+    if (c.readReceipt.profileAvatarBinderClass.isEmpty()) {
+      FieldData friendList = f.fieldData(usageEnum, FieldMatcher.create().name("FRIEND_LIST"));
+      if (friendList != null) {
+        for (MethodData reader : friendList.getReaders()) {
+          for (MethodData callee : Finder.invokes(reader)) {
+            if (callee.isMethod()
+                && "void".equals(callee.getReturnTypeName())
+                && callee.getParamTypeNames().equals(bindParams)) {
+              c.readReceipt.profileAvatarBinderClass = callee.getClassName();
+              c.readReceipt.profileAvatarBinderMethod = callee.getName();
+              break;
+            }
+          }
+          if (!c.readReceipt.profileAvatarBinderClass.isEmpty()) break;
+        }
+      }
+    }
+    String binder = c.readReceipt.profileAvatarBinderClass;
+    String loaderInterface = f.fieldType(binder, f.field(binder, FieldMatcher.create()));
+    c.readReceipt.profileAvatarLoaderClass =
+        f.clsIn(
+            Finder.packageOf(loaderInterface), ClassMatcher.create().addInterface(loaderInterface));
   }
 
   private static void userAgent(Finder f, LineVersion.Config c) {
@@ -136,7 +194,10 @@ final class MessageRules {
             "chat_ui_row_carousel_image_check_box");
 
     c.unsend.chatMessageViewHolderClass =
-        f.classUsing("Total message count should not less than 10");
+        f.classUsing(
+            ClassMatcher.create()
+                .addMethod(sig("boolean", c.message.selectionProviderClass, null, null)),
+            "System message type shouldn't be passed in ChatHistoryMessageViewHolderFactory");
     String holder = c.unsend.chatMessageViewHolderClass;
     c.unsend.methodGetItemView =
         f.method(

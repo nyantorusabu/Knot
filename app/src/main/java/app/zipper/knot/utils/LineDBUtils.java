@@ -9,13 +9,29 @@ import app.zipper.knot.R;
 import java.io.File;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 public class LineDBUtils {
+
+  private static final int SQLITE_IN_BATCH_SIZE = 500;
+  private static final int ATTACHMENT_IMAGE = 1;
+  private static final int ATTACHMENT_VIDEO = 2;
+  private static final int ATTACHMENT_AUDIO = 3;
+  private static final int ATTACHMENT_STICKER = 7;
+  private static final int ATTACHMENT_CONTACT = 13;
+  private static final int ATTACHMENT_FILE = 14;
+  private static final int ATTACHMENT_LOCATION = 15;
+  private static final int ATTACHMENT_POST = 16;
+  private static final int ATTACHMENT_EXTIMAGE = 21;
 
   private static volatile String cachedMyMid;
 
@@ -81,6 +97,45 @@ public class LineDBUtils {
       picturePathUnsupported = true;
       return null;
     }
+  }
+
+  public static class MemberProfile {
+    public final String name;
+    public final String picturePath;
+
+    public MemberProfile(String name, String picturePath) {
+      this.name = name;
+      this.picturePath = picturePath;
+    }
+  }
+
+  public static Map<String, MemberProfile> resolveMemberProfiles(Collection<String> mids) {
+    Map<String, MemberProfile> results = new HashMap<>();
+    List<String> ids = collectNonEmptyIds(mids);
+    if (ids.isEmpty()) return results;
+    try (SQLiteDatabase db = openReadOnlyDatabase("contact")) {
+      if (db == null) return results;
+      for (int start = 0; start < ids.size(); start += SQLITE_IN_BATCH_SIZE) {
+        List<String> batch = ids.subList(start, Math.min(start + SQLITE_IN_BATCH_SIZE, ids.size()));
+        String placeholders = String.join(",", Collections.nCopies(batch.size(), "?"));
+        String sql =
+            "SELECT mid, coalesce(overridden_name, address_book_name, profile_name),"
+                + " coalesce(picture_path, picture_status) FROM contacts WHERE mid IN ("
+                + placeholders
+                + ")";
+        try (Cursor cursor = db.rawQuery(sql, batch.toArray(new String[0]))) {
+          while (cursor.moveToNext()) {
+            String mid = cursor.getString(0);
+            if (mid != null && !mid.isEmpty()) {
+              results.put(mid, new MemberProfile(cursor.getString(1), cursor.getString(2)));
+            }
+          }
+        }
+      }
+    } catch (Throwable t) {
+      Knot.log("Knot: resolveMemberProfiles failed: " + t);
+    }
+    return results;
   }
 
   public static class ContactTimes {
@@ -235,32 +290,69 @@ public class LineDBUtils {
   }
 
   public static String resolveMessageContent(String serverId) {
-    if (serverId == null) return null;
-    try {
-      Context context = Knot.currentApplication();
-      if (context == null) return null;
-      File dbFile = context.getDatabasePath("naver_line");
-      if (dbFile.exists()) {
-        SQLiteDatabase db =
-            SQLiteDatabase.openDatabase(
-                dbFile.getAbsolutePath(), null, SQLiteDatabase.OPEN_READONLY);
-        Cursor cursor =
-            db.rawQuery(
-                "SELECT content, parameter FROM chat_history WHERE server_id = ?",
-                new String[] {serverId});
-        if (cursor.moveToFirst()) {
-          String content = cursor.getString(0);
-          String parameter = cursor.getString(1);
-          cursor.close();
-          db.close();
-          return resolveMessageText(content, parameter);
-        }
-        cursor.close();
-        db.close();
+    if (serverId == null || serverId.isEmpty()) return null;
+    return resolveMessageContents(Collections.singletonList(serverId)).get(serverId);
+  }
+
+  public static String resolveMessageContentByLocalId(long localId) {
+    try (SQLiteDatabase db = openReadOnlyDatabase("naver_line")) {
+      if (db == null) return null;
+      try (Cursor cursor =
+          db.rawQuery(
+              "SELECT content, parameter, attachement_type FROM chat_history WHERE id = ? LIMIT 1",
+              new String[] {String.valueOf(localId)})) {
+        if (cursor.moveToFirst()) return resolveMessageText(cursor, 0, 1, 2);
       }
     } catch (Throwable ignored) {
     }
     return null;
+  }
+
+  public static Map<String, String> resolveMessageContents(Collection<String> serverIds) {
+    Map<String, String> results = new HashMap<>();
+    List<String> ids = collectNonEmptyIds(serverIds);
+    if (ids.isEmpty()) return results;
+    try (SQLiteDatabase db = openReadOnlyDatabase("naver_line")) {
+      if (db == null) return results;
+      for (int start = 0; start < ids.size(); start += SQLITE_IN_BATCH_SIZE) {
+        List<String> batch = ids.subList(start, Math.min(start + SQLITE_IN_BATCH_SIZE, ids.size()));
+        String placeholders = String.join(",", Collections.nCopies(batch.size(), "?"));
+        String sql =
+            "SELECT server_id, content, parameter, attachement_type FROM chat_history"
+                + " WHERE server_id IN ("
+                + placeholders
+                + ")";
+        try (Cursor cursor = db.rawQuery(sql, batch.toArray(new String[0]))) {
+          while (cursor.moveToNext()) {
+            String serverId = cursor.getString(0);
+            String text = resolveMessageText(cursor, 1, 2, 3);
+            if (serverId != null && text != null && !text.isEmpty()) {
+              results.put(serverId, text);
+            }
+          }
+        }
+      }
+    } catch (Throwable ignored) {
+    }
+    return results;
+  }
+
+  private static SQLiteDatabase openReadOnlyDatabase(String dbName) {
+    Context context = Knot.currentApplication();
+    if (context == null) return null;
+    File dbFile = context.getDatabasePath(dbName);
+    if (!dbFile.exists()) return null;
+    return SQLiteDatabase.openDatabase(
+        dbFile.getAbsolutePath(), null, SQLiteDatabase.OPEN_READONLY);
+  }
+
+  private static List<String> collectNonEmptyIds(Collection<String> serverIds) {
+    if (serverIds == null || serverIds.isEmpty()) return Collections.emptyList();
+    Set<String> unique = new LinkedHashSet<>();
+    for (String id : serverIds) {
+      if (id != null && !id.isEmpty()) unique.add(id);
+    }
+    return unique.isEmpty() ? Collections.emptyList() : new ArrayList<>(unique);
   }
 
   public static long resolveMessageCreatedTime(String serverId) {
@@ -400,22 +492,105 @@ public class LineDBUtils {
     return false;
   }
 
+  private static String resolveMessageText(
+      Cursor cursor, int contentCol, int paramCol, int attachmentTypeCol) {
+    int attachmentType = cursor.isNull(attachmentTypeCol) ? 0 : cursor.getInt(attachmentTypeCol);
+    return resolveMessageText(
+        cursor.getString(contentCol), cursor.getString(paramCol), attachmentType);
+  }
+
   public static String resolveMessageText(String content, String parameter) {
-    if (content != null && !content.isEmpty() && !"null".equals(content)) {
+    return resolveMessageText(content, parameter, 0);
+  }
+
+  public static boolean isUnresolvedContent(String content) {
+    return content == null
+        || content.trim().isEmpty()
+        || "null".equals(content)
+        || "POSTNOTIFICATION".equals(content);
+  }
+
+  public static String resolveMessageText(String content, String parameter, int attachmentType) {
+    if (attachmentType == ATTACHMENT_POST || "POSTNOTIFICATION".equals(content)) {
+      return resolvePostNotificationLabel(content, parameter);
+    }
+    if (!isUnresolvedContent(content)) {
       return content;
     }
+    String byType = resolveAttachmentLabel(attachmentType, parameter);
+    if (byType != null) return byType;
+    return resolveParameterLabel(parameter);
+  }
 
-    if (parameter != null) {
-      if (parameter.contains("STKPKGID")) {
-        return ModuleResources.get(R.string.msg_sticker);
-      } else if (parameter.contains("IMAGE") || parameter.contains("image")) {
+  private static String resolvePostNotificationLabel(String content, String parameter) {
+    String albumName = extractParameterValue(parameter, "albumName");
+    String serviceType = extractParameterValue(parameter, "serviceType");
+    String serviceName = extractParameterValue(parameter, "serviceName");
+    if (albumName != null || "AB".equals(serviceType) || "Album".equalsIgnoreCase(serviceName)) {
+      String label = ModuleResources.get(R.string.msg_album);
+      return albumName != null ? label + " " + albumName : label;
+    }
+    String postText = extractParameterValue(parameter, "text");
+    if (postText == null && !isUnresolvedContent(content)) {
+      postText = content;
+    }
+    String label = ModuleResources.get(R.string.msg_post);
+    return postText != null ? label + " " + postText : label;
+  }
+
+  private static String resolveAttachmentLabel(int attachmentType, String parameter) {
+    switch (attachmentType) {
+      case ATTACHMENT_IMAGE:
+      case ATTACHMENT_EXTIMAGE:
         return ModuleResources.get(R.string.msg_image);
-      } else if (parameter.contains("VIDEO") || parameter.contains("video")) {
+      case ATTACHMENT_VIDEO:
         return ModuleResources.get(R.string.msg_video);
-      } else if (parameter.contains("FILE") || parameter.contains("file")) {
+      case ATTACHMENT_AUDIO:
+        return ModuleResources.get(R.string.msg_audio);
+      case ATTACHMENT_STICKER:
+        return parameter != null && parameter.contains("CSSTKID")
+            ? ModuleResources.get(R.string.msg_combination_sticker)
+            : ModuleResources.get(R.string.msg_sticker);
+      case ATTACHMENT_CONTACT:
+        return ModuleResources.get(R.string.msg_contact);
+      case ATTACHMENT_FILE:
         return ModuleResources.get(R.string.msg_file);
-      } else if (parameter.contains("LOCATION") || parameter.contains("location")) {
+      case ATTACHMENT_LOCATION:
         return ModuleResources.get(R.string.msg_location);
+      default:
+        return null;
+    }
+  }
+
+  private static String resolveParameterLabel(String parameter) {
+    if (parameter == null) return null;
+    if (parameter.contains("CSSTKID")) {
+      return ModuleResources.get(R.string.msg_combination_sticker);
+    }
+    if (parameter.contains("STKPKGID") || parameter.contains("STKID")) {
+      return ModuleResources.get(R.string.msg_sticker);
+    }
+    if (parameter.contains("IMAGE") || parameter.contains("image")) {
+      return ModuleResources.get(R.string.msg_image);
+    }
+    if (parameter.contains("VIDEO") || parameter.contains("video")) {
+      return ModuleResources.get(R.string.msg_video);
+    }
+    if (parameter.contains("FILE") || parameter.contains("file")) {
+      return ModuleResources.get(R.string.msg_file);
+    }
+    if (parameter.contains("LOCATION") || parameter.contains("location")) {
+      return ModuleResources.get(R.string.msg_location);
+    }
+    return extractParameterValue(parameter, "ALT_TEXT");
+  }
+
+  private static String extractParameterValue(String parameter, String key) {
+    if (parameter == null || parameter.isEmpty()) return null;
+    String[] parts = parameter.split("\t");
+    for (int i = 0; i + 1 < parts.length; i += 2) {
+      if (key.equals(parts[i]) && !parts[i + 1].isEmpty()) {
+        return parts[i + 1];
       }
     }
     return null;
@@ -497,20 +672,21 @@ public class LineDBUtils {
         String[] args;
         if (keyword == null || keyword.isEmpty()) {
           sql =
-              "SELECT server_id, content, parameter, created_time FROM chat_history"
-                  + " WHERE chat_id = ? AND from_mid = ? ORDER BY created_time DESC LIMIT 200";
+              "SELECT server_id, content, parameter, created_time, attachement_type"
+                  + " FROM chat_history WHERE chat_id = ? AND from_mid = ?"
+                  + " ORDER BY created_time DESC LIMIT 200";
           args = new String[] {chatId, senderMid};
         } else {
           sql =
-              "SELECT server_id, content, parameter, created_time FROM chat_history"
-                  + " WHERE chat_id = ? AND from_mid = ? AND content LIKE ?"
+              "SELECT server_id, content, parameter, created_time, attachement_type"
+                  + " FROM chat_history WHERE chat_id = ? AND from_mid = ? AND content LIKE ?"
                   + " ORDER BY created_time DESC LIMIT 100";
           args = new String[] {chatId, senderMid, "%" + keyword + "%"};
         }
         Cursor cursor = db.rawQuery(sql, args);
         try {
           while (cursor.moveToNext()) {
-            String text = resolveMessageText(cursor.getString(1), cursor.getString(2));
+            String text = resolveMessageText(cursor, 1, 2, 4);
             if (text == null || text.isEmpty()) continue;
             String ts = fmt.format(new Date(cursor.getLong(3)));
             results.add(
@@ -632,7 +808,7 @@ public class LineDBUtils {
 
       try {
         String sql =
-            "SELECT server_id, content, parameter, from_mid, created_time "
+            "SELECT server_id, content, parameter, from_mid, created_time, attachement_type "
                 + "FROM chat_history WHERE chat_id = ? "
                 + "AND CAST(server_id AS INTEGER) > ? "
                 + "AND CAST(server_id AS INTEGER) <= ? "
@@ -652,8 +828,6 @@ public class LineDBUtils {
 
           while (cursor.moveToNext()) {
             String mId = cursor.getString(0);
-            String rawContent = cursor.getString(1);
-            String rawParam = cursor.getString(2);
             String fromMid = cursor.getString(3);
             long timeLong = cursor.getLong(4);
 
@@ -668,7 +842,7 @@ public class LineDBUtils {
               senderName = resolvedSenderName != null ? resolvedSenderName : "Unknown";
             }
 
-            String resolvedText = resolveMessageText(rawContent, rawParam);
+            String resolvedText = resolveMessageText(cursor, 1, 2, 5);
             String formattedTime = dateFormat.format(new Date(timeLong));
 
             results.add(

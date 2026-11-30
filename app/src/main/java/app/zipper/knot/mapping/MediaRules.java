@@ -9,7 +9,6 @@ import org.luckypray.dexkit.query.enums.UsingType;
 import org.luckypray.dexkit.query.matchers.ClassMatcher;
 import org.luckypray.dexkit.query.matchers.FieldMatcher;
 import org.luckypray.dexkit.query.matchers.MethodMatcher;
-import org.luckypray.dexkit.result.FieldData;
 import org.luckypray.dexkit.result.MethodData;
 
 final class MediaRules {
@@ -73,16 +72,14 @@ final class MediaRules {
   private static void callRecording(Finder f, LineVersion.Config c) {
     if (f.id("raw", "recording_jp_start") == 0) return;
 
-    String features = f.classUsing("FEATURE_STATE_SHARE");
-    FieldData stateShare = f.fieldData(features, FieldMatcher.create().name("FEATURE_STATE_SHARE"));
-    if (stateShare != null) {
-      for (MethodData reader : stateShare.getReaders()) {
-        if (reader.isConstructor() && !reader.getClassName().equals(features)) {
-          c.callRecording.stateShareClass = reader.getClassName();
-          break;
-        }
-      }
-    }
+    c.callRecording.stateShareClass =
+        f.classUsing(
+            ClassMatcher.create()
+                .addMethod(
+                    MethodMatcher.create()
+                        .name("<init>")
+                        .addUsingField(FieldMatcher.create().name("FEATURE_STATE_SHARE"))),
+            "modelImpl");
     String share = c.callRecording.stateShareClass;
     // R8 drops the state argument from 26.18.2, leaving a setter for "record" only
     List<MethodData> recordOnly =
@@ -136,15 +133,16 @@ final class MediaRules {
 
     c.camera.cameraLauncherClass =
         f.classUsingIdIn("com.linecorp.line.media.picker", "string", "gallery_camera_error_access");
-    c.camera.methodLaunchCamera =
-        f.method(
+    MethodData launch =
+        f.methodData(
             c.camera.cameraLauncherClass,
             MethodMatcher.create().addUsingField(FieldMatcher.create().name("URL_SCHEME")));
-    c.camera.launchModeClass =
-        f.paramType(c.camera.cameraLauncherClass, c.camera.methodLaunchCamera, 1);
-    c.camera.launchCallbackClass =
-        f.paramType(c.camera.cameraLauncherClass, c.camera.methodLaunchCamera, 3);
+    c.camera.methodLaunchCamera = Finder.name(launch);
     c.camera.launchSourceClass = f.classUsing("PROFILE_FOR_SETTING");
+    // 26.19.0 inlines the 5-arg overload into the 3-arg (Activity, callback, source) wrapper
+    List<String> launchParams = Finder.params(launch);
+    c.camera.launchCallbackClass =
+        launchParams.size() == 3 ? Finder.at(launchParams, 1) : Finder.at(launchParams, 3);
     c.camera.captureChoiceClass =
         f.clsIn(
             "com.linecorp.line.media.picker",
@@ -215,7 +213,11 @@ final class MediaRules {
                 .anyOf(FieldMatcher.create().type("long"), FieldMatcher.create().type("int")));
     c.media.mediaPickerParamsClass = f.classUsing(", isPopupErrorToastOriginalOption=");
     c.media.fieldMediaPickerMaxVideoDuration =
-        f.ctorField(c.media.mediaPickerParamsClass, 73, "long");
+        f.field(
+            c.media.mediaPickerParamsClass,
+            FieldMatcher.create()
+                .type("long")
+                .addNoneOf(FieldMatcher.create().modifiers(Modifier.FINAL)));
 
     c.media.selectionValidatorClass =
         f.classUsing("\n     applyTrimmingData:\n     startPointInUs : ");
